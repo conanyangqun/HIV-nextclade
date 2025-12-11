@@ -1,0 +1,6 @@
+sifs:
+  hiv: '/home/yangqun/sifs/hiv-nextclade.sif'
+  augur: '/home/yangqun/sifs/augur.v31.3.0.sif'
+  nextclade: '/home/yangqun/sifs/nextclade.v3.15.3.sif'
+
+hiv_msa: "data/HIV1_SFL_2022_genome_DNA.fasta"

@@ -16,7 +16,9 @@ if __name__=="__main__":
     for t in glob.glob(args.tree_dir + "/*.nwk"):
         aln_fname = args.alignment_dir + "/" + t.split("/")[-1].replace(".nwk", ".fasta")
         sub_tree = Phylo.read(t, "newick")
-        sub_tree.root_at_midpoint()
+        sub_tree.root_at_midpoint() # 将树的root放在两个最远分类单元的中点处
+
+        # 以下获取所有子树root的序列
         tt = TreeAnc(sub_tree, aln=aln_fname, gtr="JC69")
         tt.infer_ancestral_sequences(marginal=True)
         ambig = np.where(np.sum(tt.tree.root.marginal_profile**2, axis=1)<0.8)[0]
@@ -25,12 +27,13 @@ if __name__=="__main__":
             root_array[tt.data.compressed_to_full_sequence_map[pos]] = 'N'
         root_sequences[t] = Seq.Seq(''.join(root_array))
 
-        subtype = t.split("/")[-1].replace(".nwk", "")
+        subtype = t.split("/")[-1].replace(".nwk", "") # 亚型
         for n in sub_tree.get_nonterminals():
             n.name = subtype + "_" + n.name
         subtrees[t] = sub_tree
 
 
+    # 比对所有的祖先序列
     SeqIO.write([SeqRecord.SeqRecord(root_sequences[t], id=t) for t in root_sequences], "results/root_seq.fasta", "fasta")
     os.system("augur tree --alignment results/root_seq.fasta --output results/root_tree_raw.nwk")
 

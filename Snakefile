@@ -1,10 +1,30 @@
+import sys
 
 genes = ["pro", "RT-p66", "RT-p51", "INT",
          "p17", "p24", "p2", "p7", "p1", "p6",
          "vif", "vpr", "tat",  "rev", "vpu",
          "gp120", "gp41", "nef"]
 
+subtypes_to_exclude = ['U', 'UO', 'O','N', 'P', 'CPZ', 'GOR']
+subtypes_to_include = ['A1', 'A2', 'A3', 'A4', 'A6', 'A7', 'A8', 'B', 'C', 'D', 'F1', 'F2', 'G', 'H', 'J', 'K', 'L']
 
+max_count = 50
+max_count_other = 200
+min_count = 3
+
+# softwares.
+sifs = config.get('sifs', {})
+sif_hiv = sifs.get('hiv', '')
+sif_augur = sifs.get('augur', '')
+sif_nextclade = sifs.get('nextclade', '')
+
+# input data.
+hiv_msa = config.get('hiv_msa', '')
+if not hiv_msa:
+    raise ValueError('HIV MSA not given.')
+    sys.exit(1)
+
+# 将数据输出到dataset目录下
 rule assemble:
     input:
         "config/reference.fasta",
@@ -24,13 +44,14 @@ rule assemble:
         mv dataset/example_sequences.fasta dataset/sequences.fasta
         """
 
-subtypes_to_exclude = ['U', 'UO', 'O','N', 'P', 'CPZ', 'GOR']
-subtypes_to_include = ['A1', 'A2', 'A3', 'A4', 'A6', 'A7', 'A8', 'B', 'C', 'D', 'F1', 'F2', 'G', 'H', 'J', 'K', 'L']
-
+# 预处理序列
+## - 提取序列ID
+## - 去冗余
+## - 去除非目标亚型的序列
 rule name_by_accession:
     message: """renaming sequences by accession"""
     input:
-        sequences=["data/HIV1_SFL_2021_genome_DNA.fasta"],
+        sequences=[hiv_msa],
         exclude = "config/exclude.txt"
     output:
         "data/sequences_renamed.fasta"
@@ -54,6 +75,7 @@ rule name_by_accession:
                         record.seq = record.seq.replace('-', '')
                         SeqIO.write(record, f, "fasta")
 
+# 将序列比对到参考基因组
 rule align:
     message: """aligning sequences to the reference using nextclade v3"""
     input:
@@ -66,31 +88,35 @@ rule align:
         translations = expand("results/translation_{gene}.fasta", gene=genes)
     params:
         translations = lambda w:"results/translation_{cds}.fasta"
-    threads: 4
+    threads: 2
+    container: sif_nextclade
     shell:
         """
-        nextclade3 run -j {threads} --input-ref {input.ref} \
+        nextclade run -j {threads} --input-ref {input.ref} \
                    --input-pathogen-json {input.pjson} --input-annotation {input.annotation} \
                    --output-fasta {output.alignment} --output-translations {params.translations} \
                    --include-reference --output-csv results/nextclade.csv  \
                    {input.sequences}
         """
 
+# 屏蔽不考虑的比对区域
 rule mask_for_tree:
     input:
         sequences = "results/alignment.fasta",
         mask = "config/mask_for_tree.bed"
     output:
         masked = "results/masked.fasta"
+    container: sif_augur
     shell:
         """
         augur mask --mask {input.mask} --sequences {input.sequences} --output {output.masked}
         """
 
+# 从序列ID中提取元信息
 rule make_metadata:
     message: """pull metadata from description of sequences"""
     input:
-        "data/HIV1_SFL_2021_genome_DNA.fasta"
+        hiv_msa
     output:
         "results/metadata.tsv"
     run:
@@ -127,9 +153,7 @@ rule make_metadata:
                 metadata.append(datum)
         pd.DataFrame(metadata).to_csv(output[0], sep='\t', index=False)
 
-max_count = 50
-max_count_other = 200
-min_count = 3
+# 根据subtype分组序列，并抽样
 rule split_by_subtype:
     input:
         alignment = "results/masked.fasta",
@@ -145,6 +169,8 @@ rule split_by_subtype:
         from collections import defaultdict
         alignments_by_subtype = defaultdict(list)
         metadata = pd.read_csv(input.metadata, sep='\t', index_col='strain')
+
+        # 将序列按照subtype分组
         for record in SeqIO.parse(input.alignment, "fasta"):
             try:
                 subtype = metadata.loc[record.id,'subtype']
@@ -165,6 +191,7 @@ rule split_by_subtype:
                     SeqIO.write(seqs[:3], others, "fasta")
                     continue
 
+            # 输出目标类型选择的序列
             with open(output.alignments + f"/{subtype}.fasta", "w") as f:
                 if len(seqs)<max_count:
                     SeqIO.write(seqs, f, "fasta")
@@ -174,6 +201,7 @@ rule split_by_subtype:
         os.system('touch '+output.touch_file)
 
 
+# 抽取序列作为examples
 rule make_examples:
     input:
         sequences = "data/sequences_renamed.fasta",
@@ -191,6 +219,7 @@ rule make_examples:
         metadata = pd.read_csv(input.metadata, sep='\t', index_col='strain')
         for record in SeqIO.parse(input.sequences, "fasta"):
             if record.id in tips:
+                # 不要末端
                 continue
             try:
                 mdata = metadata.loc[record.id].to_dict()
@@ -210,7 +239,7 @@ rule make_examples:
                 else:
                     SeqIO.write(seqs[:5], f_examples, "fasta")
 
-
+# 以subtype为单位，构建系统发育树
 rule trees_by_subtype:
     input:
         touch_file = "results/subtype_alignments_touch_file"
@@ -219,6 +248,7 @@ rule trees_by_subtype:
         touch_file = "results/subtype_trees_touch_file"
     params:
         alignments = "results/subtype_alignments"
+    container: sif_augur
     shell:
         """
         mkdir -p {output.trees}
@@ -228,6 +258,7 @@ rule trees_by_subtype:
         touch {output.touch_file}
         """
 
+# 合并所有subtype树的结果
 rule group_trees:
     message: """collect all trees and attach them as children to one large polytomy"""
     input:
@@ -237,13 +268,13 @@ rule group_trees:
     params:
         trees = "results/subtype_trees",
         aln = "results/subtype_alignments"
+    container: sif_hiv
     shell:
         """
         python3 scripts/make_global_tree.py --tree-dir {params.trees} --alignment-dir {params.aln} --output {output}
         """
 
-
-
+# 校正系统发育树
 rule refine:
     input:
         tree = "results/tree_raw.nwk",
@@ -251,6 +282,7 @@ rule refine:
     output:
         tree = "results/tree.nwk",
         node_data = "results/branch_lengths.json"
+    container: sif_augur
     shell:
         """
         augur refine --tree {input.tree} --metadata {input.metadata} \
@@ -258,6 +290,7 @@ rule refine:
                      --output-tree {output.tree} --output-node-data {output.node_data}
         """
 
+# 根据系统发育树获取clade信息
 rule clades:
     input:
         tree = "results/tree.nwk",
@@ -266,12 +299,13 @@ rule clades:
         "results/clades.json"
     params:
         min_count = min_count
+    container: sif_hiv
     shell:
         """
         python3 scripts/assign_clades.py --tree {input.tree} --metadata {input.metadata} --output {output} --min-count {params.min_count}
         """
 
-
+# 推断祖先突变
 rule ancestral:
     input:
         tree = "results/tree.nwk",
@@ -284,6 +318,7 @@ rule ancestral:
     params:
         genes = genes,
         translations = "results/translation_%GENE.fasta"
+    container: sif_augur
     shell:
         """
         augur ancestral --tree {input.tree} --alignment {input.aln} \
@@ -292,6 +327,7 @@ rule ancestral:
                         --output-node-data {output.node_data}
         """
 
+# 为节点添加额外的元信息
 rule add_metadata:
     input:
         tree = "results/tree.nwk",
@@ -314,6 +350,7 @@ rule add_metadata:
             json.dump({"nodes":nodes}, f)
 
 
+# 导出
 rule export:
     input:
         tree = "results/tree.nwk",
@@ -323,6 +360,7 @@ rule export:
         metadata = "results/metadata.tsv"
     output:
         "results/tree.json"
+    container: sif_augur
     shell:
         """
         augur export v2 --tree {input.tree} --node-data {input.node_data} --metadata {input.metadata} \
@@ -330,6 +368,7 @@ rule export:
                         --include-root-sequence-inline
         """
 
+# 清理
 rule clean:
     shell:
         """
@@ -337,6 +376,7 @@ rule clean:
         rm -r dataset/tree.json
         """
 
+# 验证nextclade数据
 rule validate:
     input:
         tree = "dataset/tree.json",
